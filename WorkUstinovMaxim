@@ -1,0 +1,463 @@
+
+1) Структура проекта
+access_control/
+  app/
+    __init__.py
+    main.py
+    db.py
+    models.py
+    schemas.py
+    security.py
+    service.py
+  requirements.txt
+  README.md
+
+
+2) requirements.txt
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+sqlalchemy==2.0.34
+pydantic==2.8.2
+pydantic-settings==2.4.0
+python-multipart==0.0.9
+
+3) app/db.py
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, DeclarativeBase
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    database_url: str = "sqlite:///./access_control.db"  # заменить на PostgreSQL при необходимости
+    admin_api_key: str = "CHANGE_ME"
+
+settings = Settings()
+
+connect_args = {"check_same_thread": False} if settings.database_url.startswith("sqlite") else {}
+engine = create_engine(settings.database_url, echo=False, future=True, connect_args=connect_args)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+
+class Base(DeclarativeBase):
+    pass
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+4) app/models.py
+import enum
+from datetime import datetime, date, time
+from sqlalchemy import (
+    String, Integer, DateTime, Date, Time, Boolean, ForeignKey, Enum, UniqueConstraint, Text
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from .db import Base
+
+class PassType(str, enum.Enum):
+    RFID = "RFID"
+    QR = "QR"
+
+class PassStatus(str, enum.Enum):
+    ACTIVE = "ACTIVE"
+    BLOCKED = "BLOCKED"
+    EXPIRED = "EXPIRED"
+
+class Employee(Base):
+    __tablename__ = "employees"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    full_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    department: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+    passes: Mapped[list["AccessPass"]] = relationship(back_populates="employee")
+    rights: Mapped[list["AccessRight"]] = relationship(back_populates="employee")
+
+class Visitor(Base):
+    __tablename__ = "visitors"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    full_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    document_id: Mapped[str] = mapped_column(String(100), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+    visits: Mapped[list["Visit"]] = relationship(back_populates="visitor")
+    passes: Mapped[list["AccessPass"]] = relationship(back_populates="visitor")
+
+class Zone(Base):
+    __tablename__ = "zones"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False, unique=True)
+    description: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+
+    rights: Mapped[list["AccessRight"]] = relationship(back_populates="zone")
+
+class AccessPass(Base):
+    __tablename__ = "passes"
+    __table_args__ = (UniqueConstraint("token", name="uq_pass_token"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token: Mapped[str] = mapped_column(String(128), nullable=False)  # номер карты/QR-токен
+    pass_type: Mapped[PassType] = mapped_column(Enum(PassType), nullable=False)
+    status: Mapped[PassStatus] = mapped_column(Enum(PassStatus), default=PassStatus.ACTIVE, nullable=False)
+
+    employee_id: Mapped[int | None] = mapped_column(ForeignKey("employees.id"), nullable=True)
+    visitor_id: Mapped[int | None] = mapped_column(ForeignKey("visitors.id"), nullable=True)
+
+    valid_from: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    valid_to: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+    employee: Mapped["Employee | None"] = relationship(back_populates="passes")
+    visitor: Mapped["Visitor | None"] = relationship(back_populates="passes")
+    events: Mapped[list["AccessEvent"]] = relationship(back_populates="access_pass")
+
+class AccessRight(Base):
+    """
+    Право доступа сотрудника в зону:
+    - по дням недели (0=Пн ... 6=Вс)
+    - по времени (start_time-end_time)
+    - по периоду действия (valid_from-valid_to, опционально)
+    """
+    __tablename__ = "access_rights"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    employee_id: Mapped[int] = mapped_column(ForeignKey("employees.id"), nullable=False)
+    zone_id: Mapped[int] = mapped_column(ForeignKey("zones.id"), nullable=False)
+
+    days_of_week: Mapped[str] = mapped_column(String(20), default="0,1,2,3,4", nullable=False)
+    start_time: Mapped[time] = mapped_column(Time, default=time(0, 0), nullable=False)
+    end_time: Mapped[time] = mapped_column(Time, default=time(23, 59), nullable=False)
+
+    valid_from: Mapped[date | None] = mapped_column(Date, nullable=True)
+    valid_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+    employee: Mapped["Employee"] = relationship(back_populates="rights")
+    zone: Mapped["Zone"] = relationship(back_populates="rights")
+
+class AccessEvent(Base):
+    __tablename__ = "access_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ts: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+    zone_id: Mapped[int] = mapped_column(ForeignKey("zones.id"), nullable=False)
+    pass_id: Mapped[int | None] = mapped_column(ForeignKey("passes.id"), nullable=True)
+
+    point: Mapped[str] = mapped_column(String(200), default="KPP-1", nullable=False)
+    allowed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
+    zone: Mapped["Zone"] = relationship()
+    access_pass: Mapped["AccessPass | None"] = relationship(back_populates="events")
+
+5) app/schemas.py
+
+from datetime import datetime, date, time
+from pydantic import BaseModel, Field
+
+class EmployeeCreate(BaseModel):
+    full_name: str
+    department: str = ""
+
+class EmployeeOut(BaseModel):
+    id: int
+    full_name: str
+    department: str
+    is_active: bool
+    class Config:
+        from_attributes = True
+
+class ZoneCreate(BaseModel):
+    name: str
+    description: str = ""
+
+class ZoneOut(BaseModel):
+    id: int
+    name: str
+    description: str
+    class Config:
+        from_attributes = True
+
+class PassCreate(BaseModel):
+    token: str = Field(min_length=3, max_length=128)
+    pass_type: str = "RFID"  # RFID/QR
+    employee_id: int | None = None
+    visitor_id: int | None = None
+    valid_from: datetime | None = None
+    valid_to: datetime | None = None
+
+class PassOut(BaseModel):
+    id: int
+    token: str
+    pass_type: str
+    status: str
+    employee_id: int | None
+    visitor_id: int | None
+    valid_from: datetime | None
+    valid_to: datetime | None
+    class Config:
+        from_attributes = True
+
+class RightCreate(BaseModel):
+    employee_id: int
+    zone_id: int
+    days_of_week: str = "0,1,2,3,4"
+    start_time: time = time(0, 0)
+    end_time: time = time(23, 59)
+    valid_from: date | None = None
+    valid_to: date | None = None
+
+class RightOut(BaseModel):
+    id: int
+    employee_id: int
+    zone_id: int
+    days_of_week: str
+    start_time: time
+    end_time: time
+    valid_from: date | None
+    valid_to: date | None
+    class Config:
+        from_attributes = True
+
+class CheckAccessIn(BaseModel):
+    token: str
+    zone_id: int
+    point: str = "KPP-1"
+    ts: datetime | None = None  # если None, берём текущее
+
+class CheckAccessOut(BaseModel):
+    allowed: bool
+    reason: str
+    event_id: int
+    ts: datetime
+
+class EventOut(BaseModel):
+    id: int
+    ts: datetime
+    zone_id: int
+    pass_id: int | None
+    point: str
+    allowed: bool
+    reason: str
+    class Config:
+        from_attributes = True
+
+6) app/security.py (простая защита админ-эндпоинтов API-ключом)
+
+from fastapi import Header, HTTPException, status
+from .db import settings
+
+def require_admin(x_api_key: str | None = Header(default=None)):
+    if x_api_key != settings.admin_api_key:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid admin API key"
+        )
+7) app/service.py (логика проверки доступа)
+
+from datetime import datetime
+from sqlalchemy.orm import Session
+from sqlalchemy import select
+from .models import AccessPass, PassStatus, Employee, AccessRight
+
+def _parse_days(days: str) -> set[int]:
+    # "0,1,2,3,4" -> {0..4}
+    result = set()
+    for part in days.split(","):
+        part = part.strip()
+        if part == "":
+            continue
+        result.add(int(part))
+    return result
+
+def check_access(db: Session, token: str, zone_id: int, ts: datetime) -> tuple[bool, str, int | None]:
+    p = db.execute(select(AccessPass).where(AccessPass.token == token)).scalar_one_or_none()
+    if not p:
+        return False, "Пропуск не найден", None
+
+    if p.status == PassStatus.BLOCKED:
+        return False, "Пропуск заблокирован", p.id
+
+    if p.valid_from and ts < p.valid_from:
+        return False, "Пропуск ещё не активен", p.id
+
+    if p.valid_to and ts > p.valid_to:
+        return False, "Истёк срок действия пропуска", p.id
+
+    # Посетитель: если visitor_id задан — допускаем только по срокам пропуска (упрощённо)
+    if p.visitor_id is not None and p.employee_id is None:
+        return True, "Доступ разрешён (посетитель по временному пропуску)", p.id
+
+    if p.employee_id is None:
+        return False, "Пропуск не привязан к сотруднику", p.id
+
+    emp = db.execute(select(Employee).where(Employee.id == p.employee_id)).scalar_one_or_none()
+    if not emp or not emp.is_active:
+        return False, "Сотрудник не активен", p.id
+
+    rights = db.execute(
+        select(AccessRight).where(
+            AccessRight.employee_id == emp.id,
+            AccessRight.zone_id == zone_id
+        )
+    ).scalars().all()
+
+    if not rights:
+        return False, "Нет прав доступа в данную зону", p.id
+
+    weekday = ts.weekday()  # 0=Пн ... 6=Вс
+    t = ts.time()
+    d = ts.date()
+
+    for r in rights:
+        days = _parse_days(r.days_of_week)
+        if weekday not in days:
+            continue
+        if not (r.start_time <= t <= r.end_time):
+            continue
+        if r.valid_from and d < r.valid_from:
+            continue
+        if r.valid_to and d > r.valid_to:
+            continue
+        return True, "Доступ разрешён", p.id
+
+    return False, "Доступ запрещён по расписанию/периоду", p.id
+
+8) app/main.py (API)
+
+from datetime import datetime
+from fastapi import FastAPI, Depends, HTTPException
+from sqlalchemy.orm import Session
+from sqlalchemy import select, desc
+
+from .db import Base, engine, get_db
+from .security import require_admin
+from . import models, schemas
+from .service import check_access
+
+app = FastAPI(title="Access Control System", version="1.0")
+
+@app.on_event("startup")
+def on_startup():
+    Base.metadata.create_all(bind=engine)
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+# Employees
+@app.post("/admin/employees", response_model=schemas.EmployeeOut, dependencies=[Depends(require_admin)])
+def create_employee(payload: schemas.EmployeeCreate, db: Session = Depends(get_db)):
+    emp = models.Employee(full_name=payload.full_name, department=payload.department)
+    db.add(emp)
+    db.commit()
+    db.refresh(emp)
+    return emp
+
+@app.get("/admin/employees", response_model=list[schemas.EmployeeOut], dependencies=[Depends(require_admin)])
+def list_employees(db: Session = Depends(get_db)):
+    return db.execute(select(models.Employee).order_by(models.Employee.id)).scalars().all()
+
+# Zones
+@app.post("/admin/zones", response_model=schemas.ZoneOut, dependencies=[Depends(require_admin)])
+def create_zone(payload: schemas.ZoneCreate, db: Session = Depends(get_db)):
+    z = models.Zone(name=payload.name, description=payload.description)
+    db.add(z)
+    db.commit()
+    db.refresh(z)
+    return z
+
+@app.get("/admin/zones", response_model=list[schemas.ZoneOut], dependencies=[Depends(require_admin)])
+def list_zones(db: Session = Depends(get_db)):
+    return db.execute(select(models.Zone).order_by(models.Zone.id)).scalars().all()
+
+# Passes
+@app.post("/admin/passes", response_model=schemas.PassOut, dependencies=[Depends(require_admin)])
+def create_pass(payload: schemas.PassCreate, db: Session = Depends(get_db)):
+    # Валидация: либо employee_id, либо visitor_id, либо оба None (но лучше привязать)
+    p = models.AccessPass(
+        token=payload.token,
+        pass_type=models.PassType(payload.pass_type),
+        employee_id=payload.employee_id,
+        visitor_id=payload.visitor_id,
+        valid_from=payload.valid_from,
+        valid_to=payload.valid_to,
+        status=models.PassStatus.ACTIVE
+    )
+    db.add(p)
+    try:
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Не удалось создать пропуск: {e}")
+    db.refresh(p)
+    return p
+
+@app.post("/admin/passes/{pass_id}/block", response_model=schemas.PassOut, dependencies=[Depends(require_admin)])
+def block_pass(pass_id: int, db: Session = Depends(get_db)):
+    p = db.get(models.AccessPass, pass_id)
+    if not p:
+        raise HTTPException(404, "Пропуск не найден")
+    p.status = models.PassStatus.BLOCKED
+    db.commit()
+    db.refresh(p)
+    return p
+
+# Rights
+@app.post("/admin/rights", response_model=schemas.RightOut, dependencies=[Depends(require_admin)])
+def create_right(payload: schemas.RightCreate, db: Session = Depends(get_db)):
+    r = models.AccessRight(
+        employee_id=payload.employee_id,
+        zone_id=payload.zone_id,
+        days_of_week=payload.days_of_week,
+        start_time=payload.start_time,
+        end_time=payload.end_time,
+        valid_from=payload.valid_from,
+        valid_to=payload.valid_to,
+    )
+    db.add(r)
+    db.commit()
+    db.refresh(r)
+    return r
+
+# Check access (главный эндпоинт прохода)
+@app.post("/access/check", response_model=schemas.CheckAccessOut)
+def access_check(payload: schemas.CheckAccessIn, db: Session = Depends(get_db)):
+    ts = payload.ts or datetime.utcnow()
+
+    allowed, reason, pass_id = check_access(db, payload.token, payload.zone_id, ts)
+
+    ev = models.AccessEvent(
+        ts=ts,
+        zone_id=payload.zone_id,
+        pass_id=pass_id,
+        point=payload.point,
+        allowed=allowed,
+        reason=reason
+    )
+    db.add(ev)
+    db.commit()
+    db.refresh(ev)
+
+    return schemas.CheckAccessOut(
+        allowed=allowed,
+        reason=reason,
+        event_id=ev.id,
+        ts=ev.ts
+    )
+
+# Events report
+@app.get("/admin/events", response_model=list[schemas.EventOut], dependencies=[Depends(require_admin)])
+def list_events(limit: int = 100, db: Session = Depends(get_db)):
+    q = select(models.AccessEvent).order_by(desc(models.AccessEvent.ts)).limit(limit)
+    return db.execute(q).scalars().all()
